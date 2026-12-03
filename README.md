@@ -1,0 +1,110 @@
+# yun139-mcp-server
+
+139 云盘（移动云盘）的 **MCP 工具服务**：把云盘能力暴露为可被大模型/智能体直接调用的工具，通过 stdio 上的 JSON-RPC（Model Context Protocol）通信。
+
+> 本项目是独立实现，与 `cloud139` CLI 没有代码、目录、依赖或命令上的复用关系。作者用 Rust 编写，选用官方 `rmcp` SDK，面向长驻服务与并发场景。
+
+## 特性
+
+- 完整 MCP stdio 服务，遵循 MCP 协议握手与工具发现流程
+- 11 个云盘工具：登录、状态、列目录、建目录、上传、下载、删除、重命名、移动、复制、同步
+- Token 自动续期（剩余不足 7 天触发），host 自动路由解析与缓存
+- 签名算法、路径规范化、分页遍历、循环检测、同名冲突检查与协议一致
+- 分片上传（100MiB/512MiB 自适应）、秒传、递归目录同步（含 dry-run 与排除规则）
+- 结构化 JSON 结果与稳定的错误分类（`kind` / `code`）
+
+## 构建与运行
+
+要求 Rust ≥ 1.88（edition 2021），Windows 需 MSVC C++ 构建工具。
+
+```bash
+cargo build --release
+# 可执行文件：target/release/yun139-mcp.exe
+```
+
+启动服务（由 MCP 客户端拉起，走 stdio）：
+
+```bash
+yun139-mcp
+yun139-mcp --help      # 查看命令行说明
+yun139-mcp --version
+```
+
+服务启动后会等待 stdin 上的 MCP 消息；日志写到 stderr，不会污染协议输出。
+
+## 配置
+
+服务按以下优先级解析凭据：
+
+1. 工具参数 `token`（Base64，可带 `Basic ` 前缀）
+2. 环境变量 `YUN139_TOKEN`
+3. 配置文件（默认 `~/.yun139-mcp/config.json`，可用 `YUN139_MCP_CONFIG` 或工具参数 `config_path` 指定）
+
+配置文件为 JSON：
+
+```json
+{
+  "authorization": "cGM6MTM4...",
+  "account": "13800138000",
+  "refresh_token": "recAbc|1|RCS|...",
+  "token_expire_time": 1798796830923,
+  "host": "https://personal-kd-njs.yun.139.com/hcy",
+  "part_size": 0,
+  "large_thumbnail": false
+}
+```
+
+字段说明见 [docs/configuration.md](docs/configuration.md)。
+
+获取 Token：登录 <https://yun.139.com/> → 浏览器开发者工具 → Application → Storage → Cookies → `authorization` 的值。以 `Basic ` 开头时可原样传入。
+
+## 工具一览
+
+| 工具 | 说明 |
+|------|------|
+| `yun139_status` | 查看账号、host、Token 过期状态 |
+| `yun139_login` | 校验 Token 并写入配置 |
+| `yun139_list` | 列目录（支持分页与递归） |
+| `yun139_mkdir` | 递归创建目录 |
+| `yun139_upload` | 上传文件/目录（含分片） |
+| `yun139_download` | 下载文件/目录 |
+| `yun139_remove` | 移入回收站 |
+| `yun139_rename` | 重命名 |
+| `yun139_move` | 移动 |
+| `yun139_copy` | 复制 |
+| `yun139_sync` | 本地↔云端单向同步 |
+
+参数 schema 与返回结构见 [docs/tools.md](docs/tools.md)。架构与模块划分见 [docs/architecture.md](docs/architecture.md)。
+
+## MCP 客户端接入示例
+
+在客户端的 MCP 配置中注册该服务（以 stdio 方式启动）：
+
+```json
+{
+  "mcpServers": {
+    "yun139": {
+      "command": "/absolute/path/to/yun139-mcp",
+      "env": { "YUN139_TOKEN": "<your authorization token>" }
+    }
+  }
+}
+```
+
+## 测试
+
+```bash
+cargo test --all-targets
+```
+
+测试使用本地 mock HTTP 服务模拟云盘端点，不依赖真实账号或网络。覆盖：Token 解析、续期 XML、签名算法、路径校验、响应解析、分页与循环检测、批量操作部分失败、路由解析等。
+
+## 安全说明
+
+- Token、Cookie 等凭据不会写入日志；日志仅输出到 stderr。
+- 配置文件以 0600 权限写入（Unix）；Windows 下依赖用户目录 ACL。
+- 删除操作把条目移入回收站，而非直接抹除。
+
+## License
+
+[MIT](LICENSE)
