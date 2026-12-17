@@ -9,6 +9,29 @@ use crate::signer::build_sign_header;
 /// 上传权益不足错误码。
 pub const UPLOAD_ENTITLEMENT_CODE: &str = "04010319";
 
+/// 只供可安全重放的调用使用。创建条目、重命名、移动和回收均不重放。
+pub(crate) async fn retry_transient<T, F, Fut>(retries: u32, mut request: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 0;
+    loop {
+        match request().await {
+            Err(e) if attempt < retries && is_transient(&e) => {
+                tokio::time::sleep(std::time::Duration::from_secs(2 << attempt)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn is_transient(error: &ServiceError) -> bool {
+    error.kind == ErrorKind::Network
+        || (error.kind == ErrorKind::Api && error.code.as_deref() == Some("04000015"))
+}
+
 /// 构造带认证的请求头（每次重新计算签名）。content_type 按接口区分。
 pub fn signed_headers(
     body: &str,
@@ -76,7 +99,7 @@ pub fn parse_base_response(text: &str, endpoint: &str, batch: bool) -> Result<Va
         .get("success")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let nested = batch && parsed.get("data").map(has_nested_failure).unwrap_or(false);
+    let nested = batch && success && has_nested_failure(&parsed);
     if !success || nested {
         let message = parsed
             .get("message")
@@ -122,8 +145,12 @@ pub async fn signed_post(
         .await
         .map_err(|e| ServiceError::new(ErrorKind::Network, format!("请求失败 {url}: {e}")))?;
     if !response.status().is_success() {
+        let kind = match response.status().as_u16() {
+            408 | 502 | 503 | 504 => ErrorKind::Network,
+            _ => ErrorKind::Api,
+        };
         return Err(ServiceError::new(
-            ErrorKind::Api,
+            kind,
             format!("请求失败 {url}: HTTP {}", response.status()),
         ));
     }
@@ -131,10 +158,10 @@ pub async fn signed_post(
         .text()
         .await
         .map_err(|e| ServiceError::new(ErrorKind::Network, format!("读取响应失败: {e}")))?;
-    let parsed = parse_base_response(&text, url, batch)?;
+    let mut parsed = parse_base_response(&text, url, batch)?;
     Ok(parsed
-        .get("data")
-        .cloned()
+        .get_mut("data")
+        .map(Value::take)
         .unwrap_or_else(|| serde_json::json!({})))
 }
 
@@ -181,4 +208,26 @@ pub async fn route_post(
         .get("data")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_budget_is_bounded_and_permanent_errors_stop_immediately() {
+        for (code, expected, seconds) in [("04000015", 5, 30), ("04010319", 1, 0)] {
+            let start = tokio::time::Instant::now();
+            let mut calls = 0;
+            let result: Result<()> = retry_transient(4, || {
+                calls += 1;
+                async { Err(ServiceError::new(ErrorKind::Api, "模拟失败").with_code(code)) }
+            })
+            .await;
+            assert_eq!(result.unwrap_err().code.as_deref(), Some(code));
+            assert_eq!(calls, expected);
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
+    }
 }

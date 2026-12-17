@@ -8,6 +8,7 @@ pub mod config;
 pub mod credentials;
 pub mod error;
 pub mod http;
+mod local;
 pub mod ops;
 pub mod paths;
 pub mod signer;

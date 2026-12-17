@@ -5,8 +5,9 @@
 | 优先级 | 来源 | 说明 |
 |--------|------|------|
 | 1 | 工具参数 `token` | 单次调用生效，不写回配置 |
-| 2 | 环境变量 `YUN139_TOKEN` | 适合 MCP 客户端注入 |
-| 3 | 配置文件 | 持久化，支持续期写回 |
+| 2 | 工具参数 `config_path` | 本次调用读取指定配置 |
+| 3 | 环境变量 `YUN139_TOKEN` | 适合 MCP 客户端注入 |
+| 4 | 默认配置文件 | 可用环境变量 `YUN139_MCP_CONFIG` 指定 |
 
 显式 `config_path` 参数或 `YUN139_MCP_CONFIG` 环境变量可覆盖默认配置路径 `~/.yun139-mcp/config.json`。
 
@@ -40,7 +41,7 @@
 - 每次操作前检查 `token_expire_time - now <= 7 天`（或字段缺失）时自动续期：
   - 端点：`POST https://aas.caiyun.feixin.10086.cn/tellin/authTokenRefresh.do`
   - XML 请求体，含 `refresh_token`、`account`、`clienttype=656`
-  - 成功后更新 `authorization`、`refresh_token` 与 `token_expire_time`
+  - 成功后更新当前客户端内存中的 `authorization`、`refresh_token` 与 `token_expire_time`。只有显式登录会写入配置文件。
 - 即便 `token_expire_time` 已过期，只要 `refresh_token` 仍有效就会尝试续期。
 
 ## 获取 Token

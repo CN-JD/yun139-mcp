@@ -145,6 +145,10 @@ async fn batch_operations_detect_partial_failure() {
 async fn upload_session_rapid_upload() {
     let server = MockServer::start();
     server.mock(|when, then| {
+        when.method(POST).path("/file/list");
+        then.json_body(serde_json::json!({"success":true,"data":{"items":[]}}));
+    });
+    server.mock(|when, then| {
         when.method(POST).path("/file/create");
         then.status(200).json_body(serde_json::json!({
             "success": true,
@@ -164,7 +168,7 @@ async fn upload_session_rapid_upload() {
 #[tokio::test]
 async fn route_resolution_when_no_cached_host() {
     let server = MockServer::start();
-    server.mock(|when, then| {
+    let route = server.mock(|when, then| {
         when.method(POST)
             .path("/user/route/qryRoutePolicy")
             .header_exists("authorization")
@@ -184,10 +188,88 @@ async fn route_resolution_when_no_cached_host() {
     let client = DriveClient::new(config, Client::new())
         .unwrap()
         .with_route_url(route_url);
-    let host = client.resolve_host().await.unwrap();
+    let (first, second) = tokio::join!(client.resolve_host(), client.resolve_host());
+    let host = first.unwrap();
+    assert_eq!(second.unwrap(), host);
+    route.assert();
     assert_eq!(host, "https://personal.example.com/hcy");
     assert_eq!(
         client.config().host.as_deref(),
         Some("https://personal.example.com/hcy")
     );
+}
+
+#[tokio::test]
+async fn numbered_page_and_lookup_stop_early_with_total() {
+    let server = MockServer::start();
+    let first = server.mock(|when, then| {
+        when.method(POST)
+            .path("/file/list")
+            .json_body_includes(r#"{"pageInfo":{"pageCursor":""}}"#);
+        then.json_body(serde_json::json!({"success":true,"data":{"items":[
+            {"fileId":"a","name":"a","size":1,"type":"file"}
+        ],"total":500,"nextPageCursor":"next"}}));
+    });
+    let client = DriveClient::new(test_config(&server.base_url()), Client::new()).unwrap();
+    assert_eq!(
+        client.find_child("/", "a").await.unwrap().unwrap().file_id,
+        "a"
+    );
+    let (items, total) = client.list_numbered("/", 1, 1).await.unwrap();
+    assert_eq!(total, 500);
+    assert_eq!(items.len(), 1);
+    assert!(client.list_numbered("/", 0, 1).await.is_err());
+    assert!(client.list_numbered("/", 1, 0).await.is_err());
+    first.assert_calls(2);
+}
+
+#[tokio::test]
+async fn numbered_page_counts_all_items_if_total_is_missing() {
+    let server = MockServer::start();
+    for (key, name, next) in [("", "a", "2"), ("2", "b", "3"), ("3", "c", "")] {
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/file/list")
+                .json_body_includes(serde_json::json!({"pageInfo":{"pageCursor":key}}).to_string());
+            then.json_body(serde_json::json!({"success":true,"data":{"items":[
+                {"fileId":name,"name":name,"type":"file","size":1}
+            ],"nextPageCursor":next}}));
+        });
+    }
+    let client = DriveClient::new(test_config(&server.base_url()), Client::new()).unwrap();
+    let (items, total) = client.list_numbered("/", 2, 2).await.unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "c");
+}
+
+#[tokio::test]
+async fn move_to_parent_is_allowed_but_move_into_child_is_rejected() {
+    use yun139_mcp::ops::changes::move_paths;
+    let server = MockServer::start();
+    for (parent, name) in [("/", "a"), ("a", "b")] {
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/file/list")
+                .json_body_includes(serde_json::json!({"parentFileId":parent}).to_string());
+            then.json_body(serde_json::json!({"success":true,"data":{"items":[
+                {"fileId":name,"name":name,"type":"folder"}
+            ]}}));
+        });
+    }
+    let moved = server.mock(|when, then| {
+        when.method(POST)
+            .path("/file/batchMove")
+            .json_body_includes(r#"{"fileIds":["b"],"toParentFileId":"/"}"#);
+        then.json_body(serde_json::json!({"success":true}));
+    });
+    let client = DriveClient::new(test_config(&server.base_url()), Client::new()).unwrap();
+    let err = move_paths(&client, &["/a".into()], "/a/b", true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Validation);
+    move_paths(&client, &["/a/b".into()], "/", false)
+        .await
+        .unwrap();
+    moved.assert();
 }

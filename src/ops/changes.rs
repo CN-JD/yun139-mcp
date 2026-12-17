@@ -178,7 +178,7 @@ async fn resolve_relocate(
                 format!("路径不存在: {normalized}"),
             ));
         }
-        if normalized == dest_path || is_descendant(&normalized, &dest_path) {
+        if normalized == dest_path || is_descendant(&dest_path, &normalized) {
             return Err(ServiceError::new(
                 ErrorKind::Validation,
                 "不能把目录移动到自身或其子目录",
@@ -228,14 +228,26 @@ pub async fn copy_paths(
 
 /// 同名冲突检查。
 async fn check_conflicts(client: &DriveClient, sources: &[String], dest_id: &str) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
     for source in sources {
         let name = source.rsplit('/').next().unwrap_or(source);
-        if client.find_child(dest_id, name).await?.is_some() {
+        if !names.insert(name) {
             return Err(ServiceError::new(
                 ErrorKind::Conflict,
-                format!("目标目录已存在同名条目: {name}"),
+                format!("源路径包含同名条目: {name}"),
             ));
         }
+    }
+    if let Some(conflict) = client
+        .list_all(dest_id, 100)
+        .await?
+        .into_iter()
+        .find(|item| names.contains(item.name.as_str()))
+    {
+        return Err(ServiceError::new(
+            ErrorKind::Conflict,
+            format!("目标目录已存在同名条目: {}", conflict.name),
+        ));
     }
     Ok(())
 }

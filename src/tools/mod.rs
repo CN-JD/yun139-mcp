@@ -7,67 +7,69 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 use crate::client::DriveClient;
-use crate::config::load_config;
+use crate::config::{load_config, resolve_config_path, save_config};
 use crate::credentials::{config_from_token, is_refresh_due};
 use crate::error::ServiceError;
 use crate::ops::changes::{copy_paths, mkdir_all, move_paths, remove_path, rename_path};
 use crate::ops::sync::sync_paths;
 use crate::ops::transfer::{collect_remote_tree, download_path, upload_path};
-use crate::types::ServiceConfig;
 
 /// 工具执行上下文：持有共享的 DriveClient（惰性加载配置）。
 pub struct ToolContext {
     http: HttpClient,
-    cached: tokio::sync::OnceCell<Arc<DriveClient>>,
+    cached: Mutex<Option<Arc<DriveClient>>>,
 }
 
 impl ToolContext {
     pub fn new(http: HttpClient) -> Self {
         Self {
             http,
-            cached: tokio::sync::OnceCell::new(),
+            cached: Mutex::new(None),
         }
     }
 
     async fn client(&self) -> Result<Arc<DriveClient>, ServiceError> {
-        self.cached
-            .get_or_try_init(|| async {
-                let config = load_config(None).await?;
-                let client = DriveClient::new(config, self.http.clone())?;
-                Ok(Arc::new(client))
-            })
-            .await
-            .cloned()
+        let mut cached = self.cached.lock().await;
+        if let Some(client) = cached.as_ref() {
+            return Ok(client.clone());
+        }
+        let config = match std::env::var("YUN139_TOKEN") {
+            Ok(token) => config_from_token(&token)?,
+            Err(_) => load_config(None).await?,
+        };
+        let client = Arc::new(DriveClient::new(config, self.http.clone())?);
+        *cached = Some(client.clone());
+        Ok(client)
     }
 
-    /// 用工具参数构造客户端：显式 token > 环境变量 > 配置文件。
-    async fn client_for(
-        &self,
-        token: Option<&String>,
-        config_path: Option<&String>,
-    ) -> Result<Arc<DriveClient>, ServiceError> {
-        if let Some(token) = token {
+    /// 显式 token 与显式配置只用于本次调用，默认账号复用连接、路由及续期结果。
+    async fn client_for(&self, auth: &AuthArgs) -> Result<Arc<DriveClient>, ServiceError> {
+        if let Some(token) = &auth.token {
             let config = config_from_token(token)?;
             return Ok(Arc::new(DriveClient::new(config, self.http.clone())?));
         }
-        if config_path.is_some() {
-            let config = load_config(config_path.map(String::as_str)).await?;
-            return Ok(Arc::new(DriveClient::new(config, self.http.clone())?));
-        }
-        if let Ok(token) = std::env::var("YUN139_TOKEN") {
-            let config = config_from_token(&token)?;
+        if let Some(path) = &auth.config_path {
+            let config = load_config(Some(path)).await?;
             return Ok(Arc::new(DriveClient::new(config, self.http.clone())?));
         }
         self.client().await
     }
 
-    fn replace_client(&self, config: ServiceConfig) -> Result<Arc<DriveClient>, ServiceError> {
-        let client = Arc::new(DriveClient::new(config, self.http.clone())?);
-        let _ = self.cached.set(client.clone());
-        Ok(client)
+    async fn save_login(
+        &self,
+        client: DriveClient,
+        path: Option<&str>,
+    ) -> Result<std::path::PathBuf, ServiceError> {
+        let mut cached = self.cached.lock().await;
+        let saved = save_config(&client.config(), path).await?;
+        if saved == resolve_config_path(None) && std::env::var_os("YUN139_TOKEN").is_none() {
+            *cached = Some(Arc::new(client));
+        }
+        Ok(saved)
     }
 }
 
@@ -78,6 +80,7 @@ pub struct AuthArgs {
     #[schemars(description = "可选的 Base64 Token（可带 Basic 前缀），优先于配置文件")]
     pub token: Option<String>,
     #[schemars(description = "可选的配置文件路径，覆盖默认查找位置")]
+    #[serde(alias = "configPath")]
     pub config_path: Option<String>,
 }
 
@@ -86,6 +89,7 @@ pub struct LoginArgs {
     #[schemars(description = "从 yun.139.com 浏览器 Cookie 获取的 authorization 值")]
     pub token: String,
     #[schemars(description = "配置写入路径，默认 ~/.yun139-mcp/config.json")]
+    #[serde(alias = "configPath")]
     pub config_path: Option<String>,
 }
 
@@ -128,9 +132,11 @@ pub struct MkdirArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UploadArgs {
     #[schemars(description = "本地文件或目录路径")]
+    #[serde(alias = "localPath")]
     pub local_path: String,
     #[schemars(description = "云端目标目录，默认 /")]
     #[serde(default = "default_slash")]
+    #[serde(alias = "remoteDir")]
     pub remote_dir: String,
     #[schemars(description = "是否递归上传目录")]
     #[serde(default)]
@@ -140,6 +146,7 @@ pub struct UploadArgs {
     pub force: bool,
     #[schemars(description = "仅上传目录内容，不包含目录名")]
     #[serde(default)]
+    #[serde(alias = "contentsOnly")]
     pub contents_only: bool,
     #[serde(flatten)]
     pub auth: AuthArgs,
@@ -150,6 +157,7 @@ pub struct DownloadArgs {
     #[schemars(description = "云端文件或目录路径")]
     pub path: String,
     #[schemars(description = "本地保存路径")]
+    #[serde(alias = "localPath")]
     pub local_path: Option<String>,
     #[schemars(description = "是否递归下载目录")]
     #[serde(default)]
@@ -174,6 +182,7 @@ pub struct RenameArgs {
     #[schemars(description = "要重命名的云端路径")]
     pub path: String,
     #[schemars(description = "新名称（不含路径）")]
+    #[serde(alias = "newName")]
     pub new_name: String,
     #[serde(flatten)]
     pub auth: AuthArgs,
@@ -203,6 +212,7 @@ pub struct SyncArgs {
     pub recursive: bool,
     #[schemars(description = "仅预览计划，不执行")]
     #[serde(default)]
+    #[serde(alias = "dryRun")]
     pub dry_run: bool,
     #[schemars(description = "同步成功后清理目标多余文件")]
     #[serde(default)]
@@ -222,9 +232,22 @@ pub struct StatusArgs {
 
 // ---------- 结果辅助 ----------
 
-fn ok(payload: serde_json::Value) -> CallToolResult {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-    CallToolResult::success(vec![ContentBlock::text(text)])
+fn ok(payload: impl Serialize) -> CallToolResult {
+    match serde_json::to_string(&payload) {
+        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Err(e) => err(ServiceError::new(
+            crate::error::ErrorKind::Internal,
+            format!("序列化结果失败: {e}"),
+        )),
+    }
+}
+
+fn transfer_result(payload: impl Serialize, failed: bool) -> CallToolResult {
+    let mut result = ok(payload);
+    if failed {
+        result.is_error = Some(true);
+    }
+    result
 }
 
 fn err(e: ServiceError) -> CallToolResult {
@@ -253,22 +276,15 @@ impl CloudTools {
         description = "检查当前配置、Token 过期状态与个人云主机地址，不发起文件操作。"
     )]
     async fn status(&self, Parameters(args): Parameters<StatusArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
-        let config = client.config();
-        let host = match config.host.clone() {
-            Some(h) => h,
-            None => match client.resolve_host().await {
-                Ok(h) => h,
-                Err(e) => return Ok(err(e)),
-            },
+        let host = match client.resolve_host().await {
+            Ok(host) => host,
+            Err(e) => return Ok(err(e)),
         };
+        let config = client.config();
         Ok(ok(serde_json::json!({
             "account": config.account,
             "host": host,
@@ -297,15 +313,18 @@ impl CloudTools {
                 format!("登录校验失败: {}", e.message),
             )));
         }
-        let path =
-            match crate::config::save_config(&client.config(), args.config_path.as_deref()).await {
-                Ok(p) => p,
-                Err(e) => return Ok(err(e)),
-            };
-        let _ = self.ctx.replace_client(client.config());
+        let account = client.config().account;
+        let path = match self
+            .ctx
+            .save_login(client, args.config_path.as_deref())
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return Ok(err(e)),
+        };
         Ok(ok(serde_json::json!({
             "logged_in": true,
-            "account": client.config().account,
+            "account": account,
             "config_path": path.to_string_lossy(),
         })))
     }
@@ -315,11 +334,7 @@ impl CloudTools {
         description = "列出云盘目录内容。recursive=true 时递归列出所有子目录。"
     )]
     async fn list(&self, Parameters(args): Parameters<ListArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
@@ -328,10 +343,20 @@ impl CloudTools {
             Err(e) => return Ok(err(e)),
         };
         if args.recursive {
+            #[derive(Serialize)]
+            struct Tree {
+                path: String,
+                recursive: bool,
+                total: usize,
+                items: Vec<crate::types::RemoteNode>,
+            }
             return match collect_remote_tree(&client, &path).await {
-                Ok(nodes) => Ok(ok(
-                    serde_json::json!({ "path": path, "recursive": true, "total": nodes.len(), "items": nodes }),
-                )),
+                Ok(nodes) => Ok(ok(Tree {
+                    path,
+                    recursive: true,
+                    total: nodes.len(),
+                    items: nodes,
+                })),
                 Err(e) => Ok(err(e)),
             };
         }
@@ -339,18 +364,24 @@ impl CloudTools {
             Ok(r) => r,
             Err(e) => return Ok(err(e)),
         };
-        let all = match client.list_all(&resolved.id, args.page_size).await {
+        if resolved
+            .entry
+            .is_some_and(|item| item.kind != crate::types::EntryKind::Folder)
+        {
+            return Ok(err(ServiceError::new(
+                crate::error::ErrorKind::Validation,
+                "远端路径不是目录",
+            )));
+        }
+        let (page_items, total) = match client
+            .list_numbered(&resolved.id, args.page, args.page_size)
+            .await
+        {
             Ok(v) => v,
             Err(e) => return Ok(err(e)),
         };
-        let start = ((args.page.saturating_sub(1)) as usize) * args.page_size as usize;
-        let page_items: Vec<_> = all
-            .iter()
-            .skip(start)
-            .take(args.page_size as usize)
-            .collect();
         Ok(ok(serde_json::json!({
-            "path": path, "total": all.len(), "page": args.page,
+            "path": path, "total": total, "page": args.page,
             "page_size": args.page_size, "items": page_items,
         })))
     }
@@ -360,16 +391,12 @@ impl CloudTools {
         description = "创建目录（可多级），已存在的目录会跳过。"
     )]
     async fn mkdir(&self, Parameters(args): Parameters<MkdirArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
         match mkdir_all(&client, &args.path).await {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(ok(outcome)),
             Err(e) => Ok(err(e)),
         }
     }
@@ -379,11 +406,7 @@ impl CloudTools {
         description = "上传本地文件或目录到云盘。目录需 recursive=true。"
     )]
     async fn upload(&self, Parameters(args): Parameters<UploadArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
@@ -397,7 +420,7 @@ impl CloudTools {
         )
         .await
         {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(transfer_result(&outcome, !outcome.failed.is_empty())),
             Err(e) => Ok(err(e)),
         }
     }
@@ -407,11 +430,7 @@ impl CloudTools {
         description = "下载云端文件到本地；下载目录需 recursive=true。"
     )]
     async fn download(&self, Parameters(args): Parameters<DownloadArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
@@ -419,7 +438,7 @@ impl CloudTools {
             .local_path
             .unwrap_or_else(|| format!("./{}", args.path.rsplit('/').next().unwrap_or("download")));
         match download_path(&client, &args.path, &local, args.recursive).await {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(transfer_result(&outcome, !outcome.failed.is_empty())),
             Err(e) => Ok(err(e)),
         }
     }
@@ -429,16 +448,12 @@ impl CloudTools {
         description = "把云端文件或目录移入回收站。删除目录需 recursive=true。"
     )]
     async fn remove(&self, Parameters(args): Parameters<RemoveArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
         match remove_path(&client, &args.path, args.recursive).await {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(ok(outcome)),
             Err(e) => Ok(err(e)),
         }
     }
@@ -448,16 +463,12 @@ impl CloudTools {
         description = "重命名云端文件或目录。默认拒绝同名冲突。"
     )]
     async fn rename(&self, Parameters(args): Parameters<RenameArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
         match rename_path(&client, &args.path, &args.new_name).await {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(ok(outcome)),
             Err(e) => Ok(err(e)),
         }
     }
@@ -467,16 +478,12 @@ impl CloudTools {
         description = "把一个或多个云端条目移动到已有目录。"
     )]
     async fn move_entries(&self, Parameters(args): Parameters<RelocateArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
         match move_paths(&client, &args.sources, &args.destination, args.force).await {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(ok(outcome)),
             Err(e) => Ok(err(e)),
         }
     }
@@ -486,30 +493,22 @@ impl CloudTools {
         description = "把一个或多个云端条目复制到已有目录。"
     )]
     async fn copy_entries(&self, Parameters(args): Parameters<RelocateArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
         match copy_paths(&client, &args.sources, &args.destination, args.force).await {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(ok(outcome)),
             Err(e) => Ok(err(e)),
         }
     }
 
     #[tool(
         name = "yun139_sync",
-        description = "本地与云端单向同步。云端路径用 cloud:/path；dry-run 可预览计划。"
+        description = "本地与云端单向同步。云端路径用 cloud:/path。dry_run=true 时只预览计划。"
     )]
     async fn sync(&self, Parameters(args): Parameters<SyncArgs>) -> ToolResult {
-        let client = match self
-            .ctx
-            .client_for(args.auth.token.as_ref(), args.auth.config_path.as_ref())
-            .await
-        {
+        let client = match self.ctx.client_for(&args.auth).await {
             Ok(c) => c,
             Err(e) => return Ok(err(e)),
         };
@@ -524,7 +523,7 @@ impl CloudTools {
         )
         .await
         {
-            Ok(outcome) => Ok(ok(serde_json::to_value(outcome).unwrap())),
+            Ok(outcome) => Ok(transfer_result(&outcome, !outcome.failed.is_empty())),
             Err(e) => Ok(err(e)),
         }
     }
@@ -538,4 +537,4 @@ impl CloudTools {
 impl ServerHandler for CloudTools {}
 
 /// 导出工具数量（用于测试断言）。
-pub const TOOL_COUNT: usize = 10;
+pub const TOOL_COUNT: usize = 11;

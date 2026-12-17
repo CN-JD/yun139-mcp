@@ -83,7 +83,8 @@ pub struct UploadSession {
     pub exist: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UploadPartUrl {
     pub part_number: u32,
     pub upload_url: String,

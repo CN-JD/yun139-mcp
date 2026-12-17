@@ -10,15 +10,15 @@
 - 11 个云盘工具：登录、状态、列目录、建目录、上传、下载、删除、重命名、移动、复制、同步
 - Token 自动续期（剩余不足 7 天触发），host 自动路由解析与缓存
 - 签名算法、路径规范化、分页遍历、循环检测、同名冲突检查与协议一致
-- 分片上传（100MiB/512MiB 自适应）、秒传、递归目录同步（含 dry-run 与排除规则）
+- 流式上传和下载、分片上传（100 MiB / 512 MiB 自适应）、空文件、秒传、递归目录同步（含预览与排除规则）
 - 结构化 JSON 结果与稳定的错误分类（`kind` / `code`）
 
 ## 构建与运行
 
-要求 Rust ≥ 1.88（edition 2021），Windows 需 MSVC C++ 构建工具。
+建议使用当前稳定版 Rust（edition 2021）。项目声明的最低版本为 1.88，当前 `Cargo.lock` 中的 `uuid 1.29.3` 要求 Rust ≥ 1.89。Windows 使用 MSVC 工具链时还需要安装 C++ 构建工具。
 
 ```bash
-cargo build --release
+cargo build --release --locked
 # 可执行文件：target/release/yun139-mcp.exe
 ```
 
@@ -37,8 +37,9 @@ yun139-mcp --version
 服务按以下优先级解析凭据：
 
 1. 工具参数 `token`（Base64，可带 `Basic ` 前缀）
-2. 环境变量 `YUN139_TOKEN`
-3. 配置文件（默认 `~/.yun139-mcp/config.json`，可用 `YUN139_MCP_CONFIG` 或工具参数 `config_path` 指定）
+2. 工具参数 `config_path` 指定的配置文件
+3. 环境变量 `YUN139_TOKEN`
+4. 环境变量 `YUN139_MCP_CONFIG` 指定的配置文件，默认 `~/.yun139-mcp/config.json`
 
 配置文件为 JSON：
 
@@ -74,7 +75,9 @@ yun139-mcp --version
 | `yun139_copy` | 复制 |
 | `yun139_sync` | 本地↔云端单向同步 |
 
-参数 schema 与返回结构见 [docs/tools.md](docs/tools.md)。架构与模块划分见 [docs/architecture.md](docs/architecture.md)。
+参数与返回结构见 [工具接口](docs/tools.md)。上游变更对照、模块职责和本地性能实测见 [架构与性能](docs/architecture.md)。
+
+同步按相对路径和大小比较文件。启用 `delete` 会清理目标范围内多余的文件，建议先用 `dry_run: true` 核对动作列表。非递归同步只处理当前层。
 
 ## MCP 客户端接入示例
 
@@ -94,7 +97,9 @@ yun139-mcp --version
 ## 测试
 
 ```bash
-cargo test --all-targets
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked
+cargo test --all-targets --locked
 ```
 
 测试使用本地 mock HTTP 服务模拟云盘端点，不依赖真实账号或网络。覆盖：Token 解析、续期 XML、签名算法、路径校验、响应解析、分页与循环检测、批量操作部分失败、路由解析等。

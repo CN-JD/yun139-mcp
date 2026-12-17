@@ -73,7 +73,7 @@ pub fn config_from_token(raw: &str) -> Result<ServiceConfig> {
 /// 是否需要续期：过期时间缺失或剩余不足阈值。
 pub fn is_refresh_due(config: &ServiceConfig, now_ms: i64) -> bool {
     match config.token_expire_time {
-        Some(expire) => expire - now_ms <= REFRESH_THRESHOLD_MS,
+        Some(expire) => expire.saturating_sub(now_ms) <= REFRESH_THRESHOLD_MS,
         None => true,
     }
 }
@@ -183,6 +183,10 @@ pub async fn refresh_token(
     let mut updated = config.clone();
     updated.authorization = BASE64.encode(format!("pc:{}:{}", config.account, token));
     updated.refresh_token = Some(token);
-    updated.token_expire_time = Some(chrono::Utc::now().timestamp_millis() + expire_seconds * 1000);
+    let expires = expire_seconds
+        .checked_mul(1000)
+        .and_then(|ms| chrono::Utc::now().timestamp_millis().checked_add(ms))
+        .ok_or_else(|| ServiceError::new(ErrorKind::Auth, "Token 续期失败: 有效期越界"))?;
+    updated.token_expire_time = Some(expires);
     Ok(updated)
 }

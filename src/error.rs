@@ -87,5 +87,8 @@ pub fn into_service_error(err: &anyhow::Error, kind: ErrorKind) -> ServiceError 
 
 /// 把 reqwest 错误转成网络错误。
 pub fn network_error(err: reqwest::Error, context: &str) -> ServiceError {
-    ServiceError::new(ErrorKind::Network, format!("{context}: {err}"))
+    ServiceError::new(
+        ErrorKind::Network,
+        format!("{context}: {}", err.without_url()),
+    )
 }

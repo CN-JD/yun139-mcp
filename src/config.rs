@@ -1,6 +1,7 @@
 //! 配置文件读写：默认 ~/.yun139-mcp/config.json，可用环境变量或工具参数覆盖。
 
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
 
 use crate::error::{ErrorKind, Result, ServiceError};
 use crate::types::ServiceConfig;
@@ -57,24 +58,14 @@ pub fn validate_config(config: &ServiceConfig) -> Result<()> {
 pub async fn save_config(config: &ServiceConfig, explicit: Option<&str>) -> Result<PathBuf> {
     validate_config(config)?;
     let path = resolve_config_path(explicit);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| ServiceError::new(ErrorKind::Io, format!("创建配置目录失败: {e}")))?;
-    }
-    let tmp = path.with_extension("tmp");
-    let text = serde_json::to_string_pretty(config)
+    let text = serde_json::to_vec_pretty(config)
         .map_err(|e| ServiceError::new(ErrorKind::Internal, format!("序列化配置失败: {e}")))?;
-    tokio::fs::write(&tmp, text)
+    let mut pending = crate::local::PendingFile::new(&path).await?;
+    pending
+        .file
+        .write_all(&text)
         .await
         .map_err(|e| ServiceError::new(ErrorKind::Io, format!("写入配置失败: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
-    }
-    tokio::fs::rename(&tmp, &path)
-        .await
-        .map_err(|e| ServiceError::new(ErrorKind::Io, format!("重命名配置文件失败: {e}")))?;
+    pending.commit().await?;
     Ok(path)
 }

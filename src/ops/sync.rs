@@ -1,6 +1,7 @@
 //! 同步操作：生成本地↔云端同步计划并执行。
 
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use glob::Pattern;
 use serde::Serialize;
@@ -8,8 +9,10 @@ use serde::Serialize;
 use crate::client::DriveClient;
 use crate::error::{ErrorKind, Result, ServiceError};
 use crate::ops::changes::remove_path;
-use crate::ops::transfer::{collect_remote_tree, download_path, ensure_remote_dir, upload_single};
-use crate::paths::parse_cloud_uri;
+use crate::ops::scan::{remote_tree, scan_local, LocalEntry};
+use crate::ops::transfer::{download_file, download_path, RemoteDirs};
+use crate::ops::upload::UploadBatch;
+use crate::paths::{normalize_remote_path, split_path};
 use crate::types::EntryKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -51,50 +54,67 @@ pub fn is_excluded(relative: &str, patterns: &[String]) -> bool {
     })
 }
 
-/// 递归扫描本地文件，返回相对路径→大小。
-async fn scan_local(root: &Path) -> Result<Vec<(String, u64)>> {
-    let mut result = Vec::new();
-    async fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, u64)>) -> Result<()> {
-        let mut entries = tokio::fs::read_dir(dir)
-            .await
-            .map_err(|e| ServiceError::new(ErrorKind::Io, format!("读取目录失败: {e}")))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| ServiceError::new(ErrorKind::Io, format!("读取目录项失败: {e}")))?
-        {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let relative = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            let ty = entry
-                .file_type()
-                .await
-                .map_err(|e| ServiceError::new(ErrorKind::Io, format!("读取文件类型失败: {e}")))?;
-            if ty.is_dir() {
-                Box::pin(walk(&entry.path(), &relative, out)).await?;
-            } else if ty.is_file() {
-                let meta = entry.metadata().await.map_err(|e| {
-                    ServiceError::new(ErrorKind::Io, format!("读取文件大小失败: {e}"))
-                })?;
-                out.push((relative, meta.len()));
-            }
-        }
-        Ok(())
-    }
-    walk(root, "", &mut result).await?;
-    Ok(result)
+/// 另一个客户端可能仍需这些恢复副本。本项目不创建或回收它们。
+fn protected_copy(relative: &str) -> bool {
+    relative
+        .split('/')
+        .any(|name| name.starts_with(".cloud139-backup-") || name.starts_with(".cloud139-upload-"))
 }
 
-/// 同步计划。
+fn different_kind(local: LocalEntry, remote: EntryKind) -> bool {
+    !matches!(
+        (local, remote),
+        (LocalEntry::Directory, EntryKind::Folder) | (LocalEntry::File(_), EntryKind::File)
+    )
+}
+
 pub struct SyncPlan {
     pub direction: SyncDirection,
     pub actions: Vec<SyncAction>,
 }
 
-/// 生成同步计划。
+struct Prepared {
+    plan: SyncPlan,
+    downloads: HashMap<String, (String, u64)>,
+    deletes: HashMap<String, DeleteTarget>,
+}
+
+enum DeleteTarget {
+    Local(u64),
+    Cloud(String, u64),
+}
+
+impl DeleteTarget {
+    async fn remove(&self, client: &DriveClient, path: &str) -> Result<()> {
+        let changed =
+            || ServiceError::new(ErrorKind::Conflict, format!("待清理条目已变化: {path}"));
+        match self {
+            Self::Cloud(id, size) => {
+                let entry = client.resolve_path(path).await?.entry.ok_or_else(changed)?;
+                if entry.kind != EntryKind::File || entry.file_id != *id || entry.size != *size {
+                    return Err(changed());
+                }
+                client.trash(std::slice::from_ref(id)).await
+            }
+            Self::Local(size) => {
+                let meta = tokio::fs::symlink_metadata(path)
+                    .await
+                    .map_err(|_| changed())?;
+                if !meta.is_file() || meta.len() != *size {
+                    return Err(changed());
+                }
+                remove_local(path).await
+            }
+        }
+    }
+}
+
+async fn remove_local(path: &str) -> Result<()> {
+    tokio::fs::remove_file(path)
+        .await
+        .map_err(|e| ServiceError::new(ErrorKind::Io, format!("删除本地文件失败: {e}")))
+}
+
 pub async fn plan_sync(
     client: &DriveClient,
     source: &str,
@@ -103,71 +123,109 @@ pub async fn plan_sync(
     delete: bool,
     exclude: &[String],
 ) -> Result<SyncPlan> {
-    let source_cloud = parse_cloud_uri(source);
-    let target_cloud = parse_cloud_uri(target);
-    if source_cloud.is_none() && target_cloud.is_none() {
-        return Err(ServiceError::new(
-            ErrorKind::Validation,
-            "同步必须有一端使用 cloud: 前缀",
-        ));
-    }
-    if source_cloud.is_some() && target_cloud.is_some() {
-        return Err(ServiceError::new(
-            ErrorKind::Validation,
-            "同步不支持云端到云端",
-        ));
-    }
-    let mut actions = Vec::new();
-    if let Some(remote_root) = target_cloud {
-        // 本地 → 云端
-        let direction = SyncDirection::Up;
-        let local_root = PathBuf::from(source);
-        let local_files = scan_local(&local_root).await?;
-        let remote_nodes = if recursive {
-            collect_remote_tree(client, &remote_root).await?
-        } else {
-            vec![]
+    Ok(prepare(client, source, target, recursive, delete, exclude)
+        .await?
+        .plan)
+}
+
+/// 两端按同一相对路径、递归深度及排除规则比较。先传输，最后才清理目标。
+async fn prepare(
+    client: &DriveClient,
+    source: &str,
+    target: &str,
+    recursive: bool,
+    delete: bool,
+    exclude: &[String],
+) -> Result<Prepared> {
+    let (direction, local, remote) =
+        match (source.strip_prefix("cloud:"), target.strip_prefix("cloud:")) {
+            (Some(path), None) => (
+                SyncDirection::Down,
+                Path::new(target),
+                normalize_remote_path(path)?,
+            ),
+            (None, Some(path)) => (
+                SyncDirection::Up,
+                Path::new(source),
+                normalize_remote_path(path)?,
+            ),
+            (None, None) => {
+                return Err(ServiceError::new(
+                    ErrorKind::Validation,
+                    "同步必须有一端使用 cloud: 前缀",
+                ))
+            }
+            _ => {
+                return Err(ServiceError::new(
+                    ErrorKind::Validation,
+                    "同步不支持云端到云端",
+                ))
+            }
         };
-        let mut remote_map = std::collections::HashMap::new();
-        for node in &remote_nodes {
-            if node.kind == EntryKind::File {
-                remote_map.insert(node.path.clone(), node.size);
+    let patterns = exclude
+        .iter()
+        .map(|p| {
+            Pattern::new(p).map_err(|e| {
+                ServiceError::new(ErrorKind::Validation, format!("排除规则无效 {p}: {e}"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let excluded = |path: &str| patterns.iter().any(|p| p.matches(path));
+    let up = direction == SyncDirection::Up;
+    let local_items = if up
+        || (delete
+            && tokio::fs::try_exists(local)
+                .await
+                .map_err(|e| ServiceError::new(ErrorKind::Io, format!("检查目录失败: {e}")))?)
+    {
+        scan_local(local, recursive, excluded).await?
+    } else {
+        BTreeMap::new()
+    };
+    let nodes = match client.resolve_path(&remote).await {
+        Ok(root) => remote_tree(client, &remote, &root, recursive, excluded).await?,
+        Err(e) if up && e.kind == ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e),
+    };
+    let base = remote.trim_end_matches('/');
+    let remote_items: BTreeMap<_, _> = nodes
+        .iter()
+        .skip(1)
+        .map(|node| (&node.path[base.len() + 1..], node))
+        .collect();
+    let mut actions = Vec::new();
+    let mut downloads = HashMap::new();
+    let mut deletes = HashMap::new();
+    let local_path = |rel: &str| local.join(rel).to_string_lossy().into_owned();
+    let conflict =
+        |rel: &str| ServiceError::new(ErrorKind::Conflict, format!("同步两端条目类型不同: {rel}"));
+    if up {
+        for (rel, &local_entry) in &local_items {
+            let entry = remote_items.get(rel.as_str());
+            if entry.is_some_and(|e| different_kind(local_entry, e.kind)) {
+                return Err(conflict(rel));
             }
-        }
-        for (rel, size) in &local_files {
-            if is_excluded(rel, exclude) {
+            let LocalEntry::File(size) = local_entry else {
                 continue;
-            }
-            let remote_path = format!("{}/{}", remote_root.trim_end_matches('/'), rel);
-            let remote_path = if remote_root == "/" {
-                format!("/{rel}")
-            } else {
-                remote_path
             };
-            if remote_map.get(&remote_path) != Some(size) {
+            if entry.map(|e| e.size) != Some(size) {
                 actions.push(SyncAction {
                     kind: "upload",
-                    source: local_root.join(rel).to_string_lossy().to_string(),
-                    target: remote_path,
+                    source: local_path(rel),
+                    target: format!("{base}/{rel}"),
                 });
             }
         }
         if delete {
-            let local_set: std::collections::HashSet<String> = local_files
-                .iter()
-                .map(|(rel, _)| {
-                    if remote_root == "/" {
-                        format!("/{rel}")
-                    } else {
-                        format!("{}/{rel}", remote_root.trim_end_matches('/'))
-                    }
-                })
-                .collect();
-            for node in &remote_nodes {
+            for (rel, node) in remote_items {
                 if node.kind == EntryKind::File
-                    && !local_set.contains(&node.path)
-                    && !is_excluded(&node.path, exclude)
+                    && !local_items.contains_key(rel)
+                    && !protected_copy(rel)
                 {
+                    deletes.insert(
+                        node.path.clone(),
+                        DeleteTarget::Cloud(node.id.clone(), node.size),
+                    );
                     actions.push(SyncAction {
                         kind: "delete",
                         source: node.path.clone(),
@@ -176,124 +234,116 @@ pub async fn plan_sync(
                 }
             }
         }
-        Ok(SyncPlan { direction, actions })
     } else {
-        // 云端 → 本地（上方校验已保证 source_cloud 存在）
-        let Some(remote_root) = source_cloud else {
-            return Err(ServiceError::new(
-                ErrorKind::Validation,
-                "同步必须有一端使用 cloud: 前缀",
-            ));
-        };
-        let direction = SyncDirection::Down;
-        let local_root = PathBuf::from(target);
-        let nodes = if recursive {
-            collect_remote_tree(client, &remote_root).await?
-        } else {
-            let resolved = client.resolve_path(&remote_root).await?;
-            let items = client.list_all(&resolved.id, 100).await?;
-            items
-                .into_iter()
-                .map(|item| {
-                    let name = item.name.clone();
-                    let path = if remote_root == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{remote_root}/{name}")
-                    };
-                    crate::types::RemoteNode {
-                        id: item.file_id,
-                        name,
-                        path,
-                        kind: item.kind,
-                        size: item.size,
+        for (&rel, node) in &remote_items {
+            let existing = if delete && local_items.contains_key(rel) {
+                local_items.get(rel).copied()
+            } else {
+                match tokio::fs::symlink_metadata(local.join(rel)).await {
+                    // 本地文件系统可能忽略大小写，禁止将同一个文件安排为下载和删除。
+                    Ok(_) if delete => {
+                        return Err(ServiceError::new(
+                            ErrorKind::Conflict,
+                            format!("本地路径存在别名: {rel}"),
+                        ))
                     }
-                })
-                .collect()
-        };
-        for node in &nodes {
-            if node.kind != EntryKind::File || is_excluded(&node.path, exclude) {
-                continue;
-            }
-            let rel = node
-                .path
-                .strip_prefix(&format!("{}/", remote_root.trim_end_matches('/')))
-                .unwrap_or(&node.name);
-            let local_path = local_root.join(rel);
-            let need = match tokio::fs::metadata(&local_path).await {
-                Ok(meta) => meta.len() != node.size,
-                Err(_) => true,
+                    Ok(meta) => Some(LocalEntry::from(&meta)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(ServiceError::new(
+                            ErrorKind::Io,
+                            format!("检查目标失败: {e}"),
+                        ))
+                    }
+                }
             };
-            if need {
+            if existing.is_some_and(|item| different_kind(item, node.kind)) {
+                return Err(conflict(rel));
+            }
+            if node.kind == EntryKind::File && existing != Some(LocalEntry::File(node.size)) {
+                downloads.insert(node.path.clone(), (node.id.clone(), node.size));
                 actions.push(SyncAction {
                     kind: "download",
                     source: node.path.clone(),
-                    target: local_path.to_string_lossy().to_string(),
+                    target: local_path(rel),
                 });
             }
         }
         if delete {
-            let cloud_set: std::collections::HashSet<String> = nodes
-                .iter()
-                .filter(|n| n.kind == EntryKind::File)
-                .map(|n| n.path.clone())
-                .collect();
-            for (rel, _) in scan_local(&local_root).await? {
-                let remote_path = if remote_root == "/" {
-                    format!("/{rel}")
-                } else {
-                    format!("{}/{rel}", remote_root.trim_end_matches('/'))
+            for (rel, item) in local_items {
+                let LocalEntry::File(size) = item else {
+                    continue;
                 };
-                if !cloud_set.contains(&remote_path) && !is_excluded(&rel, exclude) {
-                    let local_path = local_root.join(rel).to_string_lossy().to_string();
+                if !remote_items.contains_key(rel.as_str()) && !protected_copy(&rel) {
+                    let path = local_path(&rel);
+                    deletes.insert(path.clone(), DeleteTarget::Local(size));
                     actions.push(SyncAction {
                         kind: "delete",
-                        source: local_path.clone(),
-                        target: local_path,
+                        source: path.clone(),
+                        target: path,
                     });
                 }
             }
         }
-        Ok(SyncPlan { direction, actions })
     }
+    Ok(Prepared {
+        plan: SyncPlan { direction, actions },
+        downloads,
+        deletes,
+    })
 }
 
-/// 执行同步计划。
 pub async fn execute_sync(client: &DriveClient, plan: SyncPlan) -> Result<SyncOutcome> {
-    let direction = plan.direction;
+    execute(
+        client,
+        Prepared {
+            plan,
+            downloads: HashMap::new(),
+            deletes: HashMap::new(),
+        },
+    )
+    .await
+}
+
+async fn execute(client: &DriveClient, prepared: Prepared) -> Result<SyncOutcome> {
+    let SyncPlan { direction, actions } = prepared.plan;
+    let mut directories = RemoteDirs::default();
+    let mut uploads = UploadBatch::default();
     let mut outcome = SyncOutcome {
         direction,
         dry_run: false,
-        actions: plan.actions.clone(),
+        actions,
         executed: 0,
         failed: vec![],
     };
-    for action in &plan.actions {
-        let result: Result<()> = match action.kind {
+    for action in &outcome.actions {
+        if action.kind == "delete" && !outcome.failed.is_empty() {
+            break;
+        }
+        let result = match action.kind {
             "upload" => {
-                let parent = Path::new(&action.target)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "/".into());
-                let parent_id = ensure_remote_dir(client, &parent).await?;
-                let name = Path::new(&action.target)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                upload_single(client, Path::new(&action.source), &parent_id, &name, false)
+                let (parent, name) = split_path(&action.target)?;
+                let parent_id = directories.ensure(client, &parent).await?;
+                uploads
+                    .upload(client, Path::new(&action.source), &parent_id, &name, false)
                     .await
                     .map(|_| ())
             }
-            "download" => download_path(client, &action.source, &action.target, false)
-                .await
-                .map(|_| ()),
-            "delete" if direction == SyncDirection::Up => {
-                remove_path(client, &action.target, false).await.map(|_| ())
-            }
-            "delete" => tokio::fs::remove_file(&action.target)
-                .await
-                .map_err(|e| ServiceError::new(ErrorKind::Io, format!("删除本地文件失败: {e}"))),
+            "download" => match prepared.downloads.get(&action.source) {
+                Some((id, size)) => {
+                    download_file(client, id, Path::new(&action.target), *size).await
+                }
+                None => download_path(client, &action.source, &action.target, false)
+                    .await
+                    .map(|_| ()),
+            },
+            "delete" => match prepared.deletes.get(&action.target) {
+                Some(expected) => expected.remove(client, &action.target).await,
+                None if direction == SyncDirection::Up => {
+                    remove_path(client, &action.target, false).await.map(|_| ())
+                }
+                None => remove_local(&action.target).await,
+            },
             _ => Err(ServiceError::new(ErrorKind::Internal, "未知的同步动作")),
         };
         match result {
@@ -317,8 +367,9 @@ pub async fn sync_paths(
     delete: bool,
     exclude: &[String],
 ) -> Result<SyncOutcome> {
-    let plan = plan_sync(client, source, target, recursive, delete, exclude).await?;
+    let prepared = prepare(client, source, target, recursive, delete, exclude).await?;
     if dry_run {
+        let plan = prepared.plan;
         return Ok(SyncOutcome {
             direction: plan.direction,
             dry_run: true,
@@ -327,5 +378,5 @@ pub async fn sync_paths(
             failed: vec![],
         });
     }
-    execute_sync(client, plan).await
+    execute(client, prepared).await
 }
