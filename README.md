@@ -7,7 +7,7 @@
 ## 特性
 
 - 完整 MCP stdio 服务，遵循 MCP 协议握手与工具发现流程
-- 11 个云盘工具：登录、状态、列目录、建目录、上传、下载、删除、重命名、移动、复制、同步
+- 14 个云盘工具，支持文件操作、同步和回收站管理。永久删除默认禁用。
 - Token 自动续期（剩余不足 7 天触发），host 自动路由解析与缓存
 - 签名算法、路径规范化、分页遍历、循环检测、同名冲突检查与协议一致
 - 流式上传和下载、分片上传（100 MiB / 512 MiB 自适应）、空文件、秒传、递归目录同步（含预览与排除规则）
@@ -70,6 +70,9 @@ yun139-mcp --version
 | `yun139_upload` | 上传文件/目录（含分片） |
 | `yun139_download` | 下载文件/目录 |
 | `yun139_remove` | 移入回收站 |
+| `yun139_trash_list` | 按游标查看回收站 |
+| `yun139_trash_restore` | 按条目 ID 批量还原 |
+| `yun139_trash_purge` | 按条目 ID 永久删除，默认禁用 |
 | `yun139_rename` | 重命名 |
 | `yun139_move` | 移动 |
 | `yun139_copy` | 复制 |
@@ -108,7 +111,7 @@ cargo test --all-targets --locked
 
 - Token、Cookie 等凭据不会写入日志；日志仅输出到 stderr。
 - 配置文件以 0600 权限写入（Unix）；Windows 下依赖用户目录 ACL。
-- 删除操作把条目移入回收站，而非直接抹除。
+- `yun139_remove` 始终移入回收站。v1.1.0 新增的 `yun139_trash_purge` 默认禁用，只有服务进程开启开关且调用方明确确认后才会执行。详见[回收站配置](docs/configuration.md#回收站永久删除)。
 
 ## License
 

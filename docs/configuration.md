@@ -44,6 +44,14 @@
   - 成功后更新当前客户端内存中的 `authorization`、`refresh_token` 与 `token_expire_time`。只有显式登录会写入配置文件。
 - 即便 `token_expire_time` 已过期，只要 `refresh_token` 仍有效就会尝试续期。
 
+## 回收站永久删除
+
+默认无需配置。查询和还原可以直接使用，永久删除工具在工具列表中可见，但调用会返回 `PURGE_DISABLED`。普通删除和同步清理不会触发永久删除。
+
+仅当确实需要永久删除时，在 MCP 客户端启动服务的 `env` 中配置 `"YUN139_MCP_ENABLE_PURGE": "true"` 并重启服务。只有小写字符串 `true` 生效。账号配置文件和工具参数无法开启此功能。删除该环境变量并重启即可关闭。
+
+开关对该进程服务的所有账号生效。每次调用还必须传 `confirm: true`，否则返回 `PURGE_CONFIRM_REQUIRED`。此字段由调用方提供。建议同时在 MCP 客户端为该工具启用逐次人工审批。
+
 ## 获取 Token
 
 1. 浏览器登录 <https://yun.139.com/>

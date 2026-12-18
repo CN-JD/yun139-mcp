@@ -4,4 +4,5 @@ pub mod changes;
 mod scan;
 pub mod sync;
 pub mod transfer;
+pub mod trash;
 mod upload;

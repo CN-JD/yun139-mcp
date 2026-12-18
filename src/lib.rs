@@ -24,7 +24,7 @@ use crate::tools::{CloudTools, ToolContext};
 
 /// 服务元信息。
 pub const SERVER_NAME: &str = "yun139-mcp-server";
-pub const SERVER_VERSION: &str = "1.0.0";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 创建 MCP 服务实例（已连接 stdio 传输）。
 pub async fn serve_stdio() -> anyhow::Result<RunningService<RoleServer, CloudTools>> {

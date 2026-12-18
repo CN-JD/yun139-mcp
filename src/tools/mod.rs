@@ -17,6 +17,7 @@ use crate::error::ServiceError;
 use crate::ops::changes::{copy_paths, mkdir_all, move_paths, remove_path, rename_path};
 use crate::ops::sync::sync_paths;
 use crate::ops::transfer::{collect_remote_tree, download_path, upload_path};
+use crate::ops::trash;
 
 /// 工具执行上下文：持有共享的 DriveClient（惰性加载配置）。
 pub struct ToolContext {
@@ -74,6 +75,33 @@ impl ToolContext {
 }
 
 // ---------- 参数结构 ----------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TrashListArgs {
+    #[schemars(description = "首页省略，后续原样传入上一页的 next_cursor")]
+    pub cursor: Option<String>,
+    #[serde(default = "default_page_size", alias = "pageSize")]
+    pub page_size: u32,
+    #[serde(flatten)]
+    pub auth: AuthArgs,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TrashIds {
+    #[schemars(description = "同一账号回收站中的 1 至 100 个不同条目 ID，不能使用文件名或路径")]
+    pub ids: Vec<String>,
+    #[serde(flatten)]
+    pub auth: AuthArgs,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TrashPurgeArgs {
+    #[serde(flatten)]
+    pub batch: TrashIds,
+    #[serde(default)]
+    #[schemars(description = "仅在用户明确确认永久删除所选条目后传 true，目录内容也将永久删除")]
+    pub confirm: bool,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AuthArgs {
@@ -271,6 +299,63 @@ impl CloudTools {
 
 #[tool_router]
 impl CloudTools {
+    #[tool(
+        name = "yun139_trash_list",
+        description = "分页查看回收站，默认每页 100 条，next_cursor 为空时结束。",
+        annotations(read_only_hint = true)
+    )]
+    async fn trash_list(&self, Parameters(args): Parameters<TrashListArgs>) -> ToolResult {
+        let client = match self.ctx.client_for(&args.auth).await {
+            Ok(c) => c,
+            Err(e) => return Ok(err(e)),
+        };
+        match trash::list(&client, args.cursor.as_deref(), args.page_size).await {
+            Ok(page) => Ok(ok(page)),
+            Err(e) => Ok(err(e)),
+        }
+    }
+
+    #[tool(
+        name = "yun139_trash_restore",
+        description = "按 ID 批量还原回收站条目。还原位置由云端决定，成功表示已受理。"
+    )]
+    async fn trash_restore(&self, Parameters(args): Parameters<TrashIds>) -> ToolResult {
+        let client = match self.ctx.client_for(&args.auth).await {
+            Ok(c) => c,
+            Err(e) => return Ok(err(e)),
+        };
+        match trash::restore(&client, &args.ids).await {
+            Ok(()) => Ok(ok(serde_json::json!({"accepted":true,"ids":args.ids}))),
+            Err(e) => Ok(err(e)),
+        }
+    }
+
+    #[tool(
+        name = "yun139_trash_purge",
+        description = "永久删除指定回收站条目及目录内容，不可撤销。默认禁用，须先向用户确认所选条目。成功表示已受理。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn trash_purge(&self, Parameters(args): Parameters<TrashPurgeArgs>) -> ToolResult {
+        let selection = match trash::PurgeSelection::new(&args.batch.ids, args.confirm) {
+            Ok(selection) => selection,
+            Err(e) => return Ok(err(e)),
+        };
+        let client = match self.ctx.client_for(&args.batch.auth).await {
+            Ok(c) => c,
+            Err(e) => return Ok(err(e)),
+        };
+        match selection.submit(&client).await {
+            Ok(()) => Ok(ok(
+                serde_json::json!({"accepted":true,"ids":args.batch.ids}),
+            )),
+            Err(e) => Ok(err(e)),
+        }
+    }
+
     #[tool(
         name = "yun139_status",
         description = "检查当前配置、Token 过期状态与个人云主机地址，不发起文件操作。"
@@ -531,10 +616,9 @@ impl CloudTools {
 
 #[tool_handler(
     name = "yun139-mcp-server",
-    version = "1.0.0",
-    instructions = "139 云盘 MCP 服务：提供登录、列目录、上传、下载、删除、移动、复制、重命名、同步等工具。"
+    instructions = "139 云盘 MCP 服务：提供登录、列目录、上传、下载、移动、复制、重命名、同步和回收站管理。普通删除移入回收站，永久删除默认禁用。"
 )]
 impl ServerHandler for CloudTools {}
 
 /// 导出工具数量（用于测试断言）。
-pub const TOOL_COUNT: usize = 11;
+pub const TOOL_COUNT: usize = 14;

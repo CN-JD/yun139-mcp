@@ -2,6 +2,7 @@
 
 mod listing;
 mod transfer;
+pub(crate) mod trash;
 
 pub(crate) use transfer::{check_upload_name, UploadLayout};
 
