@@ -97,6 +97,14 @@ yun139-mcp --version
 }
 ```
 
+## 配套 Codex Skill
+
+[yun139](skills/yun139/SKILL.md) 提供文件整理、成果归档、项目备份、同步和恢复等工作流程。先按上节接入 MCP，再将整个 [skills/yun139](skills/yun139) 目录复制到 `$CODEX_HOME/skills/`（默认 `~/.codex/skills/`），在新会话中试用。Skill 沿用 MCP 的账号配置。
+
+- `$yun139 统计移动云盘 /资料 下各类文件的数量和大小，先给整理建议。`
+- `$yun139 把本次交付的 PDF 上传到 /客户交付/十二月，保留旧版。`
+- `$yun139 预览当前项目到 cloud:/项目备份/demo 的同步，排除构建缓存和凭据。`
+
 ## 测试
 
 ```bash

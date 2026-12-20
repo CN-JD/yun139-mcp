@@ -1,0 +1,4 @@
+interface:
+  display_name: "移动云盘管家"
+  short_description: "通过云139管理移动云盘文件，整理目录、同步资料、备份项目与工作记录"
+  default_prompt: "用 $yun139 按文件类型统计移动云盘根目录下的文件，并给出整理建议。"
